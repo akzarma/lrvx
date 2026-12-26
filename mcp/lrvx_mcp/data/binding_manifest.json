@@ -18456,6 +18456,11 @@
         },
         {
           "kind": "method",
+          "name": "isPowerOfTen",
+          "parent": "Decimal"
+        },
+        {
+          "kind": "method",
           "name": "isZero",
           "parent": "Decimal"
         },
@@ -18492,6 +18497,11 @@
         {
           "kind": "method",
           "name": "toDouble",
+          "parent": "Decimal"
+        },
+        {
+          "kind": "method",
+          "name": "toExactString",
           "parent": "Decimal"
         },
         {
