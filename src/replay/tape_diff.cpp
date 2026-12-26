@@ -56,16 +56,36 @@ void requireTapeDirectory(const std::filesystem::path& dir)
   }
 }
 
-void forEachEvent(const std::filesystem::path& dir, BinaryLogReader::EventCallback callback)
+void forEachEvent(const std::filesystem::path& dir, bool buffered, BinaryLogReader::EventCallback callback)
 {
   ReaderConfig config{};
   config.data_dir = dir;
   config.strict_ordering = true;
   BinaryLogReader reader(config);
-  if (!reader.streamForEach(std::move(callback)))
+  const bool complete = buffered ? reader.forEach(std::move(callback))
+                                 : reader.streamForEach(std::move(callback));
+  if (!complete)
   {
     throw lrvx::LrvxError("E_IO_001", "Could not read tape '" + dir.string() + "'");
   }
+}
+
+template <typename Read>
+auto withLateEventFallback(Read read)
+{
+  try
+  {
+    return read(/*buffered=*/false);
+  }
+  catch (const lrvx::LrvxError& error)
+  {
+    if (error.code() != "E_DATA_002")
+    {
+      throw;
+    }
+  }
+  // The first walk has unwound. Restart with fresh readers and result state.
+  return read(/*buffered=*/true);
 }
 
 // Adapt one tape's callback reader to pull events in lockstep with the other.
@@ -74,12 +94,12 @@ void forEachEvent(const std::filesystem::path& dir, BinaryLogReader::EventCallba
 class TapeEventStream
 {
  public:
-  explicit TapeEventStream(const std::filesystem::path& dir)
-      : _worker([this, dir]
+  TapeEventStream(const std::filesystem::path& dir, bool buffered)
+      : _worker([this, dir, buffered]
                 {
                   try
                   {
-                    forEachEvent(dir, [this](const ReplayEvent& event)
+                    forEachEvent(dir, buffered, [this](const ReplayEvent& event)
                                  {
                                    std::unique_lock lock(_mutex);
                                    _ready.wait(lock, [this] { return _stopped || _events.size() < kBufferSize; });
@@ -137,6 +157,7 @@ class TapeEventStream
   std::exception_ptr _failure;
   bool _done{false};
   bool _stopped{false};
+  // Destroy the worker before the queue and its synchronization members.
   std::jthread _worker;
 };
 
@@ -170,8 +191,10 @@ bool sameEvent(const ReplayEvent& a, const ReplayEvent& b, int64_t tolerance)
   switch (a.type)
   {
     case EventType::Trade:
-      return std::tie(a.trade.price_raw, a.trade.qty_raw, a.trade.side) ==
-             std::tie(b.trade.price_raw, b.trade.qty_raw, b.trade.side);
+      return std::tie(a.trade.price_raw, a.trade.qty_raw, a.trade.side,
+                      a.trade.instrument, a.trade.exchange_id) ==
+             std::tie(b.trade.price_raw, b.trade.qty_raw, b.trade.side,
+                      b.trade.instrument, b.trade.exchange_id);
     case EventType::BookSnapshot:
     case EventType::BookDelta:
     case EventType::BookTop:
@@ -262,21 +285,17 @@ void comparePair(const ReplayEvent* left, const ReplayEvent* right, uint64_t ind
   result.mismatches.push_back(mismatch);
 }
 
-}  // namespace
-
-TapeDiffResult diffTapes(const std::filesystem::path& left,
-                         const std::filesystem::path& right,
-                         const TapeDiffOptions& opts)
+TapeDiffResult compareTapes(const std::filesystem::path& left,
+                            const std::filesystem::path& right,
+                            const TapeDiffOptions& opts, bool buffered)
 {
-  requireTapeDirectory(left);
-  requireTapeDirectory(right);
   TapeDiffResult result;
   result.left_path = left.string();
   result.right_path = right.string();
-  TapeEventStream other(right);
+  TapeEventStream other(right, buffered);
   ReplayEvent rhs;
   uint64_t index = 0;
-  forEachEvent(left, [&](const ReplayEvent& lhs)
+  forEachEvent(left, buffered, [&](const ReplayEvent& lhs)
                {
                  comparePair(&lhs, other.next(rhs) ? &rhs : nullptr, index++, opts, result);
                  return true; });
@@ -290,13 +309,12 @@ TapeDiffResult diffTapes(const std::filesystem::path& left,
   return result;
 }
 
-TapeSummary inspectTape(const std::filesystem::path& dir)
+TapeSummary summarizeTape(const std::filesystem::path& dir, bool buffered)
 {
-  requireTapeDirectory(dir);
   TapeSummary summary;
   bool first = true;
   std::set<uint32_t> symbols;
-  forEachEvent(dir, [&](const ReplayEvent& event)
+  forEachEvent(dir, buffered, [&](const ReplayEvent& event)
                {
                  ++summary.events.at(static_cast<uint8_t>(event.type));
                  if (first)
@@ -314,6 +332,25 @@ TapeSummary inspectTape(const std::filesystem::path& dir)
                  return true; });
   summary.trade_symbol_ids.assign(symbols.begin(), symbols.end());
   return summary;
+}
+
+}  // namespace
+
+TapeDiffResult diffTapes(const std::filesystem::path& left,
+                         const std::filesystem::path& right,
+                         const TapeDiffOptions& opts)
+{
+  requireTapeDirectory(left);
+  requireTapeDirectory(right);
+  return withLateEventFallback([&](bool buffered)
+                               { return compareTapes(left, right, opts, buffered); });
+}
+
+TapeSummary inspectTape(const std::filesystem::path& dir)
+{
+  requireTapeDirectory(dir);
+  return withLateEventFallback([&](bool buffered)
+                               { return summarizeTape(dir, buffered); });
 }
 
 }  // namespace lrvx::replay

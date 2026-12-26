@@ -469,15 +469,21 @@ def cmd_bundle_validate(args: argparse.Namespace) -> int:
     return 1
 
 
+def _report_invalid_tape_path(command: str, path: Path) -> bool:
+    if path.is_dir():
+        return False
+    reason = "path is not a directory" if path.exists() else "path not found"
+    print(f"lrvx tape {command}: {reason}: {path}", file=sys.stderr)
+    return True
+
+
 def cmd_tape_diff(args: argparse.Namespace) -> int:
     from . import tape as tape_mod
     from ._lrvx import LrvxError
 
     left = Path(args.left).expanduser()
     right = Path(args.right).expanduser()
-    if not left.is_dir() or not right.is_dir():
-        print(f"lrvx tape diff: both paths must be .lrvx directories",
-              file=sys.stderr)
+    if _report_invalid_tape_path("diff", left) or _report_invalid_tape_path("diff", right):
         return 2
     try:
         diff = tape_mod.diff_tapes(
@@ -535,8 +541,7 @@ def cmd_tape_inspect(args: argparse.Namespace) -> int:
     from ._lrvx import LrvxError
 
     p = Path(args.path).expanduser().resolve()
-    if not p.is_dir():
-        print(f"lrvx tape inspect: path is not a directory: {p}", file=sys.stderr)
+    if _report_invalid_tape_path("inspect", p):
         return 1
     try:
         stats = tape_mod.inspect_tape(p)
@@ -1240,14 +1245,14 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_diff = tape_sub.add_parser(
         "diff",
-        help="Compare two .lrvx directories trade-by-trade. "
-             "Exits 0 when equal, 1 when tapes diverge.",
+        help="Compare two .lrvx directories event by event. "
+             "Exits 0 when equal, 1 when tapes diverge, and 2 on error.",
     )
     p_diff.add_argument("left", help="Path to the first .lrvx directory.")
     p_diff.add_argument("right", help="Path to the second .lrvx directory.")
     p_diff.add_argument(
         "--max-mismatches", type=int, default=16,
-        help="Stop recording per-trade mismatches after this many. Default 16.",
+        help="Maximum recorded event mismatches (0 keeps all). Default 16.",
     )
     p_diff.add_argument(
         "--ts-tolerance-ns", type=int, default=0,

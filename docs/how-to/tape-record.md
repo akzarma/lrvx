@@ -56,7 +56,7 @@ The result includes per-kind counts for both tapes and labels the events in each
 
 `--ts-tolerance-ns N` allows exchange timestamps to differ by up to `N` nanoseconds. `--max-mismatches K` limits the recorded details while the comparison continues to count every event. A cap of zero keeps all mismatches. `--json` emits the structured result.
 
-The comparison uses the streaming reader. A missing directory or an event outside the reader's reorder window raises an error.
+The comparison streams events and retries with the buffered reader when it encounters a late event. A missing directory raises an error.
 
 The C++ engine provides the same detailed diff to Python, Node, and QuickJS. Codon provides the headline result.
 

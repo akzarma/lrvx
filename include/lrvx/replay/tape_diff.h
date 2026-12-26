@@ -78,7 +78,7 @@ struct TapeDiffResult
 // Compare two .lrvx directories in the reader's timestamp order. The
 // legacy left_count/right_count fields count trades. The divergence index
 // counts all events, including books and option quotes. Missing directories
-// and events outside the reader's reorder window are errors.
+// are errors. Late events trigger a new walk with the buffered reader.
 TapeDiffResult diffTapes(const std::filesystem::path& left,
                          const std::filesystem::path& right,
                          const TapeDiffOptions& opts = {});

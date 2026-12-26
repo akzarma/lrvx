@@ -15,6 +15,8 @@
 
 #include <array>
 #include <filesystem>
+#include <initializer_list>
+#include <system_error>
 
 using namespace lrvx::replay;
 
@@ -61,6 +63,28 @@ class TapeDiffTest : public ::testing::Test
       ASSERT_TRUE(writer.writeBook(book, bids, asks));
     }
     writer.close();
+  }
+
+  void timedTrades(const char* name, std::initializer_list<int64_t> seconds)
+  {
+    BinaryLogWriter writer(WriterConfig{.output_dir = _root / name});
+    for (const auto sec : seconds)
+    {
+      ASSERT_TRUE(writer.writeTrade({.exchange_ts_ns = kStart + sec * 1'000'000'000,
+                                     .price_raw = 100 + sec,
+                                     .qty_raw = 10,
+                                     .symbol_id = sec == 5 ? 2U : 1U}));
+    }
+    writer.close();
+  }
+
+  void expectOneDifference(const char* name)
+  {
+    SCOPED_TRACE(name);
+    const auto result = diffTapes(_root / "first", _root / name);
+    EXPECT_FALSE(result.equal);
+    EXPECT_EQ(result.first_divergence_index, 0);
+    EXPECT_EQ(result.mismatches.size(), 1);
   }
 
   std::filesystem::path _root;
@@ -133,16 +157,145 @@ TEST_F(TapeDiffTest, ADeltaMissingBetweenSnapshotsChangesTheEventOrder)
   EXPECT_EQ(result.mismatches.front().right_kind, static_cast<uint8_t>(EventType::BookSnapshot));
 }
 
-TEST_F(TapeDiffTest, FailureOnTheOtherTapeReachesTheCaller)
+TEST_F(TapeDiffTest, InspectsEveryTradeWhenATapeHasALateEvent)
 {
+  timedTrades("late", {0, 20, 21, 5, 22});
+  const auto result = inspectTape(_root / "late");
+  EXPECT_EQ(result.events[static_cast<uint8_t>(EventType::Trade)], 5);
+  EXPECT_EQ(result.first_ts_ns, kStart);
+  EXPECT_EQ(result.last_ts_ns, kStart + 22'000'000'000);
+  EXPECT_EQ(result.trade_symbol_ids, (std::vector<uint32_t>{1, 2}));
+}
+
+TEST_F(TapeDiffTest, ATimeOrderRetryRecountsBothTapesFromTheStart)
+{
+  timedTrades("late", {0, 20, 21, 5, 22});
+  timedTrades("ordered", {0, 5, 20, 21, 22});
+  for (const auto& [left, right] : {std::pair{"late", "ordered"}, std::pair{"ordered", "late"}})
+  {
+    SCOPED_TRACE(left);
+    const auto result = diffTapes(_root / left, _root / right);
+    EXPECT_TRUE(result.equal);
+    EXPECT_EQ(result.left_count, 5);
+    EXPECT_EQ(result.right_count, 5);
+    EXPECT_EQ(result.first_divergence_index, std::nullopt);
+    EXPECT_TRUE(result.mismatches.empty());
+  }
+}
+
+TEST_F(TapeDiffTest, ARealReadErrorReachesTheCallerFromEitherTape)
+{
+  namespace fs = std::filesystem;
   tape("first");
-  BinaryLogWriter writer(WriterConfig{.output_dir = _root / "out_of_order"});
-  BookRecordHeader book{.exchange_ts_ns = kStart + 11'000'000'000, .symbol_id = 1};
-  ASSERT_TRUE(writer.writeBook(book, {}, {}));
-  book.exchange_ts_ns = kStart;
-  ASSERT_TRUE(writer.writeBook(book, {}, {}));
-  writer.close();
-  EXPECT_THROW(diffTapes(_root / "first", _root / "out_of_order"), lrvx::LrvxError);
+  const auto readable = _root / "first";
+  const auto unreadable = _root / "unreadable";
+  ASSERT_TRUE(fs::create_directory(unreadable));
+  const auto original = fs::status(unreadable).permissions();
+  std::error_code error;
+  fs::permissions(unreadable, fs::perms::none, error);
+  if (error)
+  {
+    GTEST_SKIP() << "cannot make the test directory unreadable: " << error.message();
+  }
+
+  std::error_code read_error;
+  (void)fs::directory_iterator(unreadable, read_error);
+  if (!read_error)
+  {
+    fs::permissions(unreadable, original);
+    GTEST_SKIP() << "this user can read a directory with no permission bits";
+  }
+
+  EXPECT_EQ(read_error, std::errc::permission_denied);
+  EXPECT_THROW(diffTapes(readable, unreadable), fs::filesystem_error);
+  EXPECT_THROW(diffTapes(unreadable, readable), fs::filesystem_error);
+  fs::permissions(unreadable, original);
+}
+
+TEST_F(TapeDiffTest, TradeQuantitySideSymbolInstrumentAndExchangeAreCompared)
+{
+  const TradeRecord reference{.exchange_ts_ns = kStart, .price_raw = 90, .qty_raw = 5, .symbol_id = 1, .side = 0, .instrument = 1, .exchange_id = 10};
+  const auto write = [&](const char* name, const TradeRecord& trade)
+  {
+    BinaryLogWriter writer(WriterConfig{.output_dir = _root / name});
+    ASSERT_TRUE(writer.writeTrade(trade));
+    writer.close();
+  };
+  const auto check = [&](const char* name, auto change)
+  {
+    auto trade = reference;
+    change(trade);
+    write(name, trade);
+    expectOneDifference(name);
+  };
+  write("first", reference);
+  check("quantity", [](TradeRecord& trade)
+        { ++trade.qty_raw; });
+  check("side", [](TradeRecord& trade)
+        { trade.side = 1; });
+  check("symbol", [](TradeRecord& trade)
+        { ++trade.symbol_id; });
+  check("instrument", [](TradeRecord& trade)
+        { ++trade.instrument; });
+  check("exchange", [](TradeRecord& trade)
+        { ++trade.exchange_id; });
+}
+
+TEST_F(TapeDiffTest, BookAskKindInstrumentAndExchangeAreCompared)
+{
+  const BookRecordHeader reference{.exchange_ts_ns = kStart, .symbol_id = 1, .bid_count = 1, .ask_count = 1, .instrument = 1, .exchange_id = 10};
+  const std::array<BookLevel, 1> bids{{{100, 10}}};
+  const BookLevel ask{102, 10};
+  const auto write = [&](const char* name, const BookRecordHeader& header, BookLevel level)
+  {
+    BinaryLogWriter writer(WriterConfig{.output_dir = _root / name});
+    ASSERT_TRUE(writer.writeBook(header, bids, std::span<const BookLevel>(&level, 1)));
+    writer.close();
+  };
+  const auto check = [&](const char* name, auto change)
+  {
+    auto header = reference;
+    change(header);
+    write(name, header, ask);
+    expectOneDifference(name);
+  };
+  write("first", reference, ask);
+  write("ask", reference, BookLevel{103, 10});
+  expectOneDifference("ask");
+  check("kind", [](BookRecordHeader& header)
+        { header.type = 1; });
+  check("instrument", [](BookRecordHeader& header)
+        { ++header.instrument; });
+  check("exchange", [](BookRecordHeader& header)
+        { ++header.exchange_id; });
+}
+
+TEST_F(TapeDiffTest, PoolStateHeaderAndPayloadAreCompared)
+{
+  const PoolStateRecordHeader reference{.exchange_ts_ns = kStart, .symbol_id = 1, .sub_type = 1, .venue = 1, .exchange_id = 10};
+  const std::array payload{std::byte{1}, std::byte{2}};
+  const auto write = [&](const char* name, const PoolStateRecordHeader& header, const auto& bytes)
+  {
+    BinaryLogWriter writer(WriterConfig{.output_dir = _root / name});
+    ASSERT_TRUE(writer.writePoolState(header, bytes.data(), bytes.size()));
+    writer.close();
+  };
+  const auto check = [&](const char* name, auto change)
+  {
+    auto header = reference;
+    change(header);
+    write(name, header, payload);
+    expectOneDifference(name);
+  };
+  write("first", reference, payload);
+  write("payload", reference, std::array{std::byte{1}, std::byte{3}});
+  expectOneDifference("payload");
+  check("subtype", [](PoolStateRecordHeader& header)
+        { ++header.sub_type; });
+  check("venue", [](PoolStateRecordHeader& header)
+        { ++header.venue; });
+  check("exchange", [](PoolStateRecordHeader& header)
+        { ++header.exchange_id; });
 }
 
 TEST_F(TapeDiffTest, OptionQuoteChangeComparesUnequal)
