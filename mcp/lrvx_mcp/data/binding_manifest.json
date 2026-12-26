@@ -28521,6 +28521,11 @@
         },
         {
           "kind": "method",
+          "name": "opensOn",
+          "parent": "TradingCalendar"
+        },
+        {
+          "kind": "method",
           "name": "session",
           "parent": "TradingCalendar"
         },
