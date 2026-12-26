@@ -471,6 +471,7 @@ def cmd_bundle_validate(args: argparse.Namespace) -> int:
 
 def cmd_tape_diff(args: argparse.Namespace) -> int:
     from . import tape as tape_mod
+    from ._lrvx import LrvxError
 
     left = Path(args.left).expanduser()
     right = Path(args.right).expanduser()
@@ -478,22 +479,26 @@ def cmd_tape_diff(args: argparse.Namespace) -> int:
         print(f"lrvx tape diff: both paths must be .lrvx directories",
               file=sys.stderr)
         return 2
-    diff = tape_mod.diff_tapes(
-        left, right,
-        max_mismatches=int(args.max_mismatches),
-        field_tolerance_ns=int(args.ts_tolerance_ns),
-    )
+    try:
+        diff = tape_mod.diff_tapes(
+            left, right,
+            max_mismatches=int(args.max_mismatches),
+            field_tolerance_ns=int(args.ts_tolerance_ns),
+        )
+    except (LrvxError, RuntimeError) as exc:
+        print(f"lrvx tape diff: {exc}", file=sys.stderr)
+        return 2
     if args.json:
         import json as _json
         print(_json.dumps(diff.to_dict(), indent=2, sort_keys=True))
     else:
         if diff.equal:
             print(f"lrvx tape diff: EQUAL "
-                  f"({diff.left_count} trade(s) on each side)")
+                  f"({sum(diff.left_events.values())} event(s) on each side)")
         else:
             print(f"lrvx tape diff: DIVERGENCE")
-            print(f"  left:  {diff.left_path}  trades={diff.left_count}")
-            print(f"  right: {diff.right_path}  trades={diff.right_count}")
+            print(f"  left:  {diff.left_path}  events={diff.left_events}")
+            print(f"  right: {diff.right_path}  events={diff.right_events}")
             print(f"  first_divergence_index: {diff.first_divergence_index}")
             for m in diff.mismatches[:10]:
                 print(f"  [{m['index']}] left={m['left']} right={m['right']}")
@@ -527,15 +532,22 @@ def cmd_lint_lookahead(args: argparse.Namespace) -> int:
 
 def cmd_tape_inspect(args: argparse.Namespace) -> int:
     from . import tape as tape_mod
+    from ._lrvx import LrvxError
 
     p = Path(args.path).expanduser().resolve()
-    if not p.exists():
-        print(f"lrvx tape inspect: path not found: {p}", file=sys.stderr)
+    if not p.is_dir():
+        print(f"lrvx tape inspect: path is not a directory: {p}", file=sys.stderr)
         return 1
-    stats = tape_mod.inspect_tape(p)
+    try:
+        stats = tape_mod.inspect_tape(p)
+    except (LrvxError, RuntimeError) as exc:
+        print(f"lrvx tape inspect: {exc}", file=sys.stderr)
+        return 1
     print(f"lrvx tape inspect: {stats.path}")
     print(f"  trades       : {stats.trade_count}")
-    if stats.trade_count > 0:
+    print(f"  books        : {stats.book_count}")
+    print(f"  events       : {stats.events}")
+    if any(stats.events.values()):
         span_ns = stats.last_ts_ns - stats.first_ts_ns
         print(f"  first ts (ns): {stats.first_ts_ns}")
         print(f"  last  ts (ns): {stats.last_ts_ns}")
